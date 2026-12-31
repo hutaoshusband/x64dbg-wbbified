@@ -3374,12 +3374,21 @@ bool dbgrestartadmin()
         auto last = wcsrchr(wszProgramPath, L'\\');
         if(last)
             *last = L'\0';
-        //TODO: possibly escape characters in gInitCmd
-        std::wstring params = L"\"" + gInitExe + L"\"";
-        if(!gInitCmd.empty())
-            params += L" -- " + gInitCmd;
+        std::wstring params;
+        const wchar_t* userDirectory = BridgeUserDirectory();
+        if(userDirectory && *userDirectory)
+            params += L"-userdir \"" + std::wstring(userDirectory) + L"\" ";
+        if(!gInitExe.empty())
+        {
+            //TODO: possibly escape characters in gInitCmd
+            params += L"\"" + gInitExe + L"\"";
+            if(!gInitCmd.empty())
+                params += L" -- " + gInitCmd;
+        }
         if(!gInitDir.empty())
             params = L"-workingDir \"" + gInitDir + L"\" " + params;
+        // Release the local MCP listener before the elevated copy reuses the same staged config and port.
+        cmddirectexec("StopMCPServer");
         auto result = ShellExecuteW(NULL, L"runas", file.c_str(), params.c_str(), wszProgramPath, SW_SHOWDEFAULT);
         return INT_PTR(result) > 32;
     }

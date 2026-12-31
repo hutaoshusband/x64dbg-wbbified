@@ -17,12 +17,17 @@ python tools/mcp_stdio_bridge.py --smoke-test --arch x64
 python tools/mcp_stdio_bridge.py --print-config cursor
 ```
 
-The stdio bridge owns an isolated x64 debugger and exposes 80 MCP tools
-(`LoadBinary`, `Disassemble`, `SetBreakpoint`, ...) plus bridge helpers
-(`BridgeInfo`, event journal, `.RVA` addresses) to Claude, Cursor, VS Code
-and any MCP client. Setup, workflows and the checkpoint roadmap:
-[docs/agentic-use.md](docs/agentic-use.md). Verbatim tool reference:
-[docs/legacy-tool-catalog.md](docs/legacy-tool-catalog.md).
+The stdio bridge owns an isolated x64 debugger and exposes the 80 backend MCP
+tools (`LoadBinary`, `Disassemble`, `SetBreakpoint`, ...) plus bridge-native
+tools for UAC elevation (`BridgeElevate`), listing/attaching every active
+x64dbg window including elevated ones (`BridgeListInstances`,
+`BridgeAttachInstance`), and driving the live GUI and installed plugins such as
+ScyllaHide (`BridgeListActions`, `BridgeInvokeAction`, `BridgeListWidgets`,
+`BridgeSetWidgetValue`, `BridgeListPlugins`, ...). Setup, workflows and the
+checkpoint roadmap: [docs/agentic-use.md](docs/agentic-use.md). Verbatim backend
+tool reference: [docs/legacy-tool-catalog.md](docs/legacy-tool-catalog.md).
+Run `python tools/update_agents.py` after updating the checkout to refresh every
+installed agent client's MCP entry automatically.
 
 ## Contributing
 

@@ -35,9 +35,27 @@ Claude Desktop (`%APPDATA%/Claude/claude_desktop_config.json`) and Cursor
 with `"type": "stdio"` ([example](../mcp/vscode.example.json)).
 
 After adding the server, restart the client (or reconnect MCP servers) and ask
-the agent to list its `x64dbg` tools. It should see 81 tools: the 80 backend
+the agent to list its `x64dbg` tools. It should see 96 tools: the 80 backend
 tools (e.g. `Echo`, `LoadBinary`, `GetDebugState`, `Disassemble`,
-`SetBreakpoint`) plus the bridge-native `BridgeInfo`.
+`SetBreakpoint`) plus 16 bridge-native tools (`BridgeInfo`,
+`BridgeListInstances`, `BridgeAttachInstance`, `BridgeDetachInstance`,
+`BridgeElevate`, `BridgeListWindows`, `BridgeListActions`, `BridgeInvokeAction`,
+`BridgeSetActionChecked`, `BridgeListWidgets`, `BridgeInvokeWidget`,
+`BridgeSetWidgetValue`, `BridgeReadWidgetItems`, `BridgeActivateWindow`,
+`BridgeCloseWindow`, `BridgeListPlugins`).
+
+After updating this checkout (bridge, deployment binaries or plugin), run:
+
+```powershell
+python tools/update_agents.py
+```
+
+It refreshes the `x64dbg` MCP entry in every installed client config on this
+machine (OpenCode, Cursor, Gemini, VS Code, Codex, Claude where present) to
+launch the current bridge script, preserves all other MCP servers, and prunes
+old tool-catalog caches so the next agent session sees the new version. Cache
+validity is also tied to the bridge version and a content fingerprint of the
+staged deployment.
 
 Some clients lazy-load tools: if a call fails with "unknown tool" for a name
 that `ListCommandsByCategory` advertises, use the client's tool search to load
@@ -51,8 +69,37 @@ client-side loading state, never a server gap.
   registers, memory, disassembly/assembly, modules, threads, call stack,
   PEB, expression evaluation, event log, raw debugger commands.
   Full verbatim reference: [legacy-tool-catalog.md](legacy-tool-catalog.md).
-- Bridge-native `BridgeInfo` tool: bridge/backend versions, debugger PID,
-  active profile (PEB hiding, loader breaks) and host notes. The `initialize`
+- Elevation without losing the session: `BridgeElevate` (or `--elevate` at
+  launch) starts/relaunches the bridge-owned debugger through a single real
+  Windows UAC prompt while the stdio connection stays alive. `LoadBinary`
+  automatically detects PE manifests requesting `requireAdministrator` or
+  `highestAvailable`, triggers that UAC prompt first and retries the load, so
+  x64dbg's blocking "Restart as admin?" dialog never breaks the connection.
+  `BridgeListInstances` also lists elevated instances opened by the user.
+- Every active x64dbg window: `BridgeListInstances` discovers all live
+  wininspect/x64dbg processes and all of their windows on this machine,
+  including elevated/admin and user-started instances, and reports their MCP
+  endpoint, GUI-agent endpoint, PID, architecture and elevation. Tokens are
+  never returned. `BridgeAttachInstance` lets any agent attach its MCP session
+  to one of those existing instances (by `instanceId`, `pid`, `port` or
+  `hwnd`); `BridgeDetachInstance` leaves that window running and returns to a
+  private owned debugger. `--list-instances` prints the same inventory from the
+  shell.
+- Full GUI and plugin control: the updated GUI ships an in-process agent
+  endpoint (loopback only, per-process 256-bit bearer token in `%LOCALAPPDATA%`
+  under `x64dbg-wbbified/instances`) that can enumerate and operate the real Qt
+  action/widget tree even across integrity levels. Use `BridgeListWindows`,
+  `BridgeListActions` / `BridgeInvokeAction` to open any menu/action (including
+  plugin menus such as ScyllaHide), then `BridgeListWidgets`,
+  `BridgeInvokeWidget`, `BridgeSetWidgetValue` and `BridgeReadWidgetItems` to
+  inspect and drive the resulting dialog controls (checkboxes, edits, combos,
+  tabs, lists, trees, tables, buttons). `BridgeListPlugins` lists installed
+  plugin files and plugin menu actions. Actions and clicks are queued on the
+  GUI thread, so modal plugin dialogs opened with `exec()` do not stall the
+  agent session.
+- Bridge-native `BridgeInfo` tool: bridge/backend versions, deployment
+  fingerprint, debugger PID/elevation/adoption, active profile (PEB hiding,
+  loader breaks), GUI-agent availability and host notes. The `initialize`
   response also carries these as `instructions`.
 - Anti-detection defaults: the owned debugger starts with `HideDebugger=1`
   (PEB hiding). Pass `--show-debugger` to disable it for a run.
@@ -92,14 +139,22 @@ Typical first tasks to give an agent:
 ## How it works (isolation and security)
 
 - Each bridge run stages a private copy of `WinTools/x64` under
-  `%LOCALAPPDATA%/x64dbg-wbbified/Agentic/agentic-*/` plus a fresh profile.
-  The repository and `WinTools` are never modified.
+  `%LOCALAPPDATA%/x64dbg-wbbified/Agentic/agentic-*/` plus a fresh profile; the
+  run directory is only created when the debugger actually starts. The
+  repository and `WinTools` are never modified.
 - The backend HTTP endpoint binds `127.0.0.1` on a random free port with a
-  random 256-bit bearer token. The token never appears on stdout or in logs.
-- The bridge verifies the listener PID equals the owned debugger PID before
-  sending the token anywhere.
-- The debugger and any debuggee it spawns are bound to an owned Windows job
-  object (`KILL_ON_CLOSE`); closing stdin ends the whole tree.
+  random 256-bit bearer token. The GUI agent endpoint binds loopback on its own
+  random port with an independent random 256-bit token. Tokens never appear on
+  stdout, in tool results, or in logs; discovery results sanitize them and only
+  expose `tokenAvailable`/endpoint metadata. Token files live under the user's
+  `%LOCALAPPDATA%` profile; bridge-owned instances are recorded in
+  `x64dbg-wbbified/instances` so other agents can discover and attach to them.
+- The bridge verifies the listener PID equals the expected debugger PID (owned
+  or attached) before sending tokens. Elevated processes are additionally
+  shut down through the GUI agent endpoint instead of the job object.
+- The non-elevated debugger and any debuggee it spawns are bound to an owned
+  Windows job object (`KILL_ON_CLOSE`); closing stdin ends the whole tree.
+  Attached external instances are left running.
 - Scope: local x64 only. x32 fails explicitly — the shipped x32 deployment
   has no MCP plugin yet. Remote exposure of the backend port is unsupported.
 
@@ -113,6 +168,8 @@ Typical first tasks to give an agent:
 | Agent sees no tools | Client config path/typo, or the client needs a restart/reconnect. Validate with `--smoke-test` outside the client first. |
 | Debuggee detects the debugger | Default hiding covers PEB checks; ScyllaHide options in the staged `plugins/` dir can be tuned per run. Attach/pause with hiding enabled is a known open engine gate (see `tests/README.md`). |
 | Debug state vanished mid-task (target gone, breakpoints lost) | The idle watchdog stopped the GUI after `--idle-timeout` without tool activity. Re-run the setup calls, or raise the timeout (`--idle-timeout 600`) / disable it (`--idle-timeout 0`) for long analyses. |
+| Target requires admin / x64dbg prompt would restart it | `LoadBinary` detects elevation manifests and calls the UAC flow itself; call `BridgeElevate` manually if needed and keep using the same MCP session. Attach to an already-elevated instance with `BridgeListInstances` + `BridgeAttachInstance`. |
+| `GUI/plugin agent endpoint unavailable` | The attached instance is an older debugger build without the GUI agent endpoint. Update the deployment (rebuild/replace `WinTools/x64`) and restart that x64dbg window, or use a bridge-owned instance. |
 
 ## Roadmap checkpoints
 

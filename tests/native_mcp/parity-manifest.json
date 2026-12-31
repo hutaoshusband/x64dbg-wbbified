@@ -148,7 +148,7 @@
     {"path": "x64dbg/src/dbg/dbghelp/dbghelp.h", "sha256": "4e556135cc506e2a30d78c24fd2934a832a7c663f6d2ba5a76f16da9e86e0b85"},
     {"path": "x64dbg/src/dbg/dbghelp_safe.cpp", "sha256": "e28614373fa52779f650d4059df05d474c9bd60bfb716f7f9ab6e2c7a58618ec"},
     {"path": "x64dbg/src/dbg/dbghelp_safe.h", "sha256": "4957a084cedb22ee018db1d9508210e9c53055c16b9a7f8a98af167d14da3875"},
-    {"path": "x64dbg/src/dbg/debugger.cpp", "sha256": "4c03457d020f8315ae7b18d22ae2e69e92d5b7b57d7ab0bb437739ac1e132e09"},
+    {"path": "x64dbg/src/dbg/debugger.cpp", "sha256": "f10bb26ad114b56a04aa3425ed30a0ae69baf12a5a067ba9ce1b2927d167f498"},
     {"path": "x64dbg/src/dbg/debugger.h", "sha256": "b013dd5c996fb1e7adcf6f913246eb020bb7ae1bb0780443f4119c06cb9ae1db"},
     {"path": "x64dbg/src/dbg/debugger_cookie.h", "sha256": "80c3883e36d6a58ddf662aff943d2ada3837e9da31c38fec8d8e9a6d366ef764"},
     {"path": "x64dbg/src/dbg/debugger_tracing.h", "sha256": "5d640a26538f2c6ad8f2b34810c773c47a0a228c45c3d7fd124a9203664b61b2"},

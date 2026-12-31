@@ -569,6 +569,8 @@ set(gui_SOURCES
 	"src/gui/Src/Accessible/AccessibleStdTable.h"
 	"src/gui/Src/Accessible/AccessibleTraceBrowser.cpp"
 	"src/gui/Src/Accessible/AccessibleTraceBrowser.h"
+	"src/gui/Src/Agent/AgentServer.cpp"
+	"src/gui/Src/Agent/AgentServer.h"
 	"src/gui/Src/BasicView/AbstractSearchList.h"
 	"src/gui/Src/BasicView/AbstractStdTable.cpp"
 	"src/gui/Src/BasicView/AbstractStdTable.h"
@@ -984,6 +986,7 @@ set_target_properties(gui PROPERTIES
 )
 
 set(CMKR_TARGET gui)
+include("cmake/agent.cmake")
 include("cmake/deps.cmake")
 
 # Target: exe

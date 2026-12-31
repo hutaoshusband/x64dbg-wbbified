@@ -190,7 +190,7 @@ X64DBG_RELEASE.compile-definitions = ["X64DBG_RELEASE"]
 msvc.link-options = [
     "/PDBALTPATH:$<TARGET_PDB_FILE_NAME:gui>",
 ]
-include-after = ["cmake/deps.cmake"]
+include-after = ["cmake/agent.cmake", "cmake/deps.cmake"]
 compile-features = ["cxx_std_17"]
 
 [target.gui.properties]

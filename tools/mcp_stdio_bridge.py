@@ -1,4 +1,4 @@
-"""x64dbg-wbbified agentic MCP bridge (Checkpoint 1).
+"""x64dbg-wbbified agentic MCP bridge.
 
 Exposes the legacy x64dbg MCP HTTP endpoint as a newline-delimited JSON-RPC
 server on stdio, which is the transport most AI-agent MCP clients speak.
@@ -8,19 +8,25 @@ The bridge owns one isolated debugger lifetime per process, started lazily
 
 1. Stage a private copy of ``WinTools/<arch>`` outside the repository.
 2. Launch ``wininspect.exe`` with a fresh profile, random port and random
-   bearer token, bound to an owned Windows job object.
-3. Verify the HTTP listener belongs to the owned debugger PID, then run the
-   MCP ``initialize`` handshake against the backend.
+   bearer token, bound to an owned Windows job object (or request one UAC
+   elevation without dropping the stdio session).
+3. Verify the HTTP listener belongs to the expected debugger PID, then run the
+   MCP ``initialize`` handshake and discover the in-process GUI/plugin agent
+   endpoint.
 4. Forward stdio JSON-RPC to the backend session while the agent is active
    (``initialize``, ``ping``, ``BridgeInfo`` and cached ``tools/list``
    are answered with no debugger running; the first real ``tools/call``
    launches the visible GUI).
 5. Stop the owned debugger after ``--idle-timeout`` seconds without a
    backend-backed call, and shut everything down on stdin EOF and exit.
-   Pass ``--eager`` to launch the debugger at bridge startup instead.
+   Pass ``--eager`` to launch at startup, ``--elevate`` to launch elevated, or
+   ``--list-instances`` to list every active x64dbg window/endpoint.
 
-Nothing is written to the repository or to ``WinTools``. The bearer token is
-random per run and never written to stdout or the log in clear text.
+Bridge-native tools add UAC elevation, discovery/attachment of every live
+x64dbg instance (including elevated windows), and Qt action/widget/dialog
+control for installed plugins. Nothing is written to the repository or to
+``WinTools``; bearer tokens stay in memory/user-scoped registry files, are
+ACL-protected, and are never written to stdout, logs or tool results.
 
 Usage (from the repository root)::
 
@@ -34,6 +40,7 @@ Only the standard library is used so agent hosts need no extra install.
 
 import argparse
 import collections
+import copy
 import ctypes
 import hashlib
 import json
@@ -51,7 +58,12 @@ import urllib.request
 from ctypes import wintypes
 from pathlib import Path
 
-BRIDGE_VERSION = "0.2.0"
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+import mcp_agent_support as agent_support
+
+BRIDGE_VERSION = "0.4.0"
 BRIDGE_NAME = "x64dbg-wbbified"
 ROOT = Path(__file__).resolve().parent.parent
 HOST = "127.0.0.1"
@@ -60,10 +72,23 @@ CLIENT_PROTOCOLS = ("2025-11-25", "2025-03-26", "2024-11-05")
 DEFAULT_RUN_ROOT = Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir())) / "x64dbg-wbbified" / "Agentic"
 DEFAULT_IDLE_TIMEOUT = 120
 WATCHDOG_INTERVAL = 5
+CATALOG_SCHEMA_VERSION = 2
 
 
 def default_catalog_cache(architecture):
-    return Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir())) / "x64dbg-wbbified" / f"tools-catalog-{architecture}.json"
+    # Versioned filename so older bridge processes cannot clobber the new schema.
+    return Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir())) / "x64dbg-wbbified" / f"tools-catalog-{architecture}-v{CATALOG_SCHEMA_VERSION}.json"
+
+
+def static_catalog(architecture):
+    path = TOOLS_DIR / f"legacy-catalog-{architecture}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("tools"), list):
+        return None
+    return {"tools": data["tools"]}
 # Loader-stop profiles written into each fresh debugger profile. "off" keeps the
 # initial system pause and the entry-point stop but skips TLS/DLL/thread stops,
 # so one `run` reaches the entry point. "stock" preserves x64dbg defaults.
@@ -78,9 +103,72 @@ LOADER_BREAKS_PROFILES = {
               "ThreadEnd": 0, "ThreadNameSet": 0, "DebugStrings": 0, "NtTerminateProcess": 0},
 }
 BARE_RVA = re.compile(r"\.([0-9A-Fa-f]+)$")
-BRIDGE_TOOL = {"name": "BridgeInfo",
-               "description": "Describe this bridge session: bridge/backend versions, debugger PID, profile (PEB hiding, loader breaks), and environment notes.",
-               "inputSchema": {"type": "object", "properties": {}}}
+
+
+def _bridge_tool(name, description, properties=None, required=None):
+    schema = {"type": "object", "properties": properties or {}}
+    if required:
+        schema["required"] = required
+    return {"name": name, "description": description, "inputSchema": schema}
+
+
+BIT = {"type": "boolean"}
+INT = {"type": "integer"}
+STR = {"type": "string"}
+ANY = {}
+
+BRIDGE_TOOLS = [
+    _bridge_tool("BridgeListInstances",
+                 "List every active x64dbg/wininspect instance and all of its windows on this system, including elevated/admin windows and instances started by the user. Shows MCP and GUI-agent endpoints, elevation, PID, architecture, and whether this bridge can attach. Never returns bearer tokens.", {}),
+    _bridge_tool("BridgeAttachInstance",
+                 "Attach this MCP session to an existing active x64dbg instance (for example an elevated window started by the user). Subsequent legacy tools and GUI/plugin tools target that instance. The previous bridge-owned debugger is closed if it was owned by this bridge.",
+                 {"instanceId": STR, "pid": INT, "port": INT, "hwnd": STR}),
+    _bridge_tool("BridgeDetachInstance",
+                 "Stop using the currently attached external instance. It is left running for the user; the next real tool call starts a fresh bridge-owned debugger.", {}),
+    _bridge_tool("BridgeElevate",
+                 "Request Windows UAC elevation for the bridge-owned debugger. The user only clicks the UAC prompt; the stdio MCP connection and tool session stay alive and the caller can continue immediately. Not available for an attached external instance.",
+                 {"restart": BIT}),
+    _bridge_tool("BridgeListWindows",
+                 "List visible top-level windows (dialogs, plugin dialogs, main window) of the current debugger process. Use the returned windowId with BridgeListWidgets / BridgeCloseWindow.",
+                 {"includeHidden": BIT, "query": STR}),
+    _bridge_tool("BridgeListActions",
+                 "List semantic Qt/x64dbg actions and menu entries, including menus and dialogs added by installed plugins (for example ScyllaHide). Filter by query, menu path, enabled/visible state or checked state.",
+                 {"query": STR, "menu": STR, "menuPath": STR, "enabled": BIT, "visible": BIT, "checkedOnly": BIT,
+                  "includeMenus": BIT, "limit": INT, "offset": INT}),
+    _bridge_tool("BridgeInvokeAction",
+                 "Invoke a QAction/menu entry by actionId or by text/menuPath/objectName (for example a plugin's Options... entry). Queued on the GUI thread, so dialogs opened with exec() do not block the agent session.",
+                 {"actionId": STR, "text": STR, "menuPath": STR, "objectName": STR, "checked": BIT}),
+    _bridge_tool("BridgeSetActionChecked",
+                 "Set the checked state of a checkable action/menu entry.",
+                 {"actionId": STR, "text": STR, "menuPath": STR, "objectName": STR, "checked": BIT}, ["checked"]),
+    _bridge_tool("BridgeListWidgets",
+                 "Inspect widgets of a window (or all visible top-level windows): buttons, checkboxes, radio buttons, edits, combos, spinboxes, tabs, lists, trees, tables, labels, groups. Returns stable widgetIds, text, values, checked/enabled/visible state, items and geometry.",
+                 {"windowId": STR, "includeHidden": BIT, "query": STR, "type": STR, "class": STR, "objectName": STR,
+                  "limit": INT, "offset": INT}),
+    _bridge_tool("BridgeInvokeWidget",
+                 "Click a button/checkbox/radio button widget identified by widgetId or a selector (windowId/objectName/text/type/class/index). Queued on the GUI thread.",
+                 {"widgetId": STR, "windowId": STR, "objectName": STR, "text": STR, "type": STR, "class": STR, "index": INT}),
+    _bridge_tool("BridgeSetWidgetValue",
+                 "Set a widget value: text for line/text editors, number for spinboxes/sliders, checked for checkable buttons, item/index/text for comboboxes, tab index/text for tab widgets, row/item for lists/trees/tables. Returns the updated widget state.",
+                 {"widgetId": STR, "windowId": STR, "objectName": STR, "text": STR, "type": STR, "class": STR, "index": INT,
+                  "value": ANY, "checked": BIT, "row": INT, "column": INT, "itemText": STR}),
+    _bridge_tool("BridgeReadWidgetItems",
+                 "Read items/rows/cells of a combobox, tabs, list, tree, table or item-view widget, with offset/limit pagination.",
+                 {"widgetId": STR, "windowId": STR, "objectName": STR, "text": STR, "type": STR, "class": STR,
+                  "offset": INT, "limit": INT}),
+    _bridge_tool("BridgeActivateWindow",
+                 "Bring a dialog or main window to the foreground by windowId or title/objectName.",
+                 {"windowId": STR, "title": STR, "objectName": STR}),
+    _bridge_tool("BridgeCloseWindow",
+                 "Close/reject a dialog window by windowId or title/objectName (does not stop debugging unless the main window is closed).",
+                 {"windowId": STR, "title": STR, "objectName": STR}),
+    _bridge_tool("BridgeListPlugins",
+                 "List installed plugin files (including sha256/loaded state) and plugin menu actions from the current debugger's plugin directory, so agents can find and use plugins such as ScyllaHide.", {}),
+    {"name": "BridgeInfo",
+     "description": "Describe this bridge session: versions, debugger PID/elevation/attachment, profile (PEB hiding, loader breaks), available bridge tools and environment notes.",
+     "inputSchema": {"type": "object", "properties": {}}},
+]
+BRIDGE_TOOL_NAMES = {tool["name"] for tool in BRIDGE_TOOLS}
 
 KERNEL = ctypes.WinDLL("kernel32", use_last_error=True)
 USER = ctypes.WinDLL("user32", use_last_error=True)
@@ -251,26 +339,59 @@ def write_profile_ini(profile, hide_debugger, loader_breaks):
         encoding="utf-8")
 
 
+class ExternalProcess:
+    """Process reference for an elevated or attached debugger.
+
+    The bridge cannot put an elevated process in its job object or kill it
+    directly from a medium-integrity parent; lifecycle requests go through the
+    debugger's own agent endpoint instead.
+    """
+
+    def __init__(self, pid, creation_time, adopted=False):
+        self.pid = int(pid)
+        self.creation_time = str(creation_time)
+        self.adopted = bool(adopted)
+        self.returncode = None
+
+    def poll(self):
+        if self.returncode is not None:
+            return self.returncode
+        if agent_support.process_alive(self.pid, self.creation_time):
+            return None
+        self.returncode = -1
+        return self.returncode
+
+    def wait(self, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self.poll() is None:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired("wininspect.exe", timeout)
+            time.sleep(0.1)
+        return self.returncode
+
+    def kill(self):
+        # Elevated/adopted processes are shut down through the agent endpoint.
+        return None
+
+
 class Backend:
-    """One owned debugger process plus its authenticated MCP HTTP session."""
+    """One debugger process plus its authenticated MCP HTTP session."""
 
     def __init__(self, architecture, deployment=None, run_root=None, hide_debugger=True,
                  startup_timeout=45, request_timeout=60, loader_breaks="off",
-                 idle_timeout=DEFAULT_IDLE_TIMEOUT, catalog_cache=None):
+                 idle_timeout=DEFAULT_IDLE_TIMEOUT, catalog_cache=None, elevate=False):
         if loader_breaks not in LOADER_BREAKS_PROFILES:
             raise BridgeError(f"Unknown loader-breaks profile '{loader_breaks}'")
         self.architecture = architecture
         self.loader_breaks = loader_breaks
         self.deployment = Path(deployment) if deployment else ROOT / "WinTools" / architecture
-        if run_root:
-            self.run_root = Path(run_root)
-        else:
-            DEFAULT_RUN_ROOT.mkdir(parents=True, exist_ok=True)
-            self.run_root = Path(tempfile.mkdtemp(prefix="agentic-", dir=str(DEFAULT_RUN_ROOT)))
+        self.run_root = Path(run_root) if run_root else None
+        self._explicit_run_root = run_root is not None
         self.hide_debugger = hide_debugger
         self.startup_timeout = startup_timeout
         self.request_timeout = request_timeout
         self.idle_timeout = idle_timeout
+        self._owned_idle_timeout = idle_timeout
         self.catalog_cache = Path(catalog_cache) if catalog_cache else default_catalog_cache(architecture)
         self.auth = secrets.token_hex(32)
         self.port = None
@@ -284,6 +405,16 @@ class Backend:
         self.capabilities = None
         self.instructions = None
         self.started = False
+        self.elevate = bool(elevate)
+        self.elevated = False
+        self.adopted = False
+        self.pid = None
+        self.creation_time = None
+        self.agent_port = None
+        self.agent_token = None
+        self.agent_version = None
+        self.registry_path = None
+        self._deployment_fingerprint_cache = None
         self.last_activity = time.monotonic()
         self._guard = threading.RLock()
 
@@ -294,41 +425,105 @@ class Backend:
     def note_activity(self):
         self.last_activity = time.monotonic()
 
+    def current_identity(self):
+        if self.pid is not None and self.creation_time is not None:
+            return (int(self.pid), str(self.creation_time))
+        return None
+
     def ensure_started(self):
         """Launch the owned debugger on first use; no-op while it runs."""
         with self._guard:
             if self.is_running():
                 return self.server_info
+            if not self.adopted and self._try_adopt_replacement():
+                return self.server_info
             self.start()
             return self.server_info
+
+    def _try_adopt_replacement(self):
+        """Reconnect when x64dbg relaunched itself (for example elevated) on our port/stage."""
+        if self.adopted or self.port is None or self.stage is None:
+            return False
+        pid = listener_pid(self.port)
+        if not pid or (self.pid is not None and int(pid) == int(self.pid)):
+            return False
+        info = agent_support.query_process(pid)
+        if not info or not info.get("imagePath"):
+            return False
+        try:
+            same_binary = Path(info["imagePath"]).resolve() == (Path(self.stage) / "wininspect.exe").resolve()
+        except OSError:
+            same_binary = False
+        if not same_binary:
+            return False
+        log(f"debugger was relaunched externally as pid={pid}; reconnecting to the same session")
+        if self.job is not None:
+            self.job.close()
+            self.job = None
+        self.proc = ExternalProcess(pid, info["creationTime"])
+        self.pid = int(pid)
+        self.creation_time = str(info["creationTime"])
+        self.elevated = agent_support.process_token_elevated(pid) is True
+        self.session = None
+        self.started = False
+        self.rid = 1
+        self.agent_port = None
+        self.agent_token = None
+        self.agent_version = None
+        try:
+            self._connect_ready()
+        except BridgeError as error:
+            log(f"reconnect after external relaunch failed: {error}")
+            return False
+        return True
 
     def check_idle(self):
         """Stop a debugger that outlived ``idle_timeout``. Returns True if stopped."""
         if not self.__dict__.get("idle_timeout"):
             return False
         with self._guard:
-            if not self.is_running():
+            if not self.is_running() or self.adopted:
                 return False
             if time.monotonic() - self.last_activity < self.idle_timeout:
                 return False
             log(f"debugger idle for {self.idle_timeout}s, stopping GUI (state is discarded)")
-            self.stop()
+            self.stop(cleanup=True)
             return True
 
+    def deployment_fingerprint(self):
+        cached = self.__dict__.get("_deployment_fingerprint_cache")
+        if cached:
+            return cached
+        digest = hashlib.sha256()
+        digest.update(f"bridge:{BRIDGE_VERSION}\0".encode())
+        deployment = Path(self.deployment)
+        if deployment.is_dir():
+            for path in sorted(deployment.rglob("*")):
+                if not path.is_file() or path.suffix.lower() not in (".exe", ".dll", ".dp64", ".dp32"):
+                    continue
+                try:
+                    digest.update(path.relative_to(deployment).as_posix().encode())
+                    digest.update(b"\0")
+                    with path.open("rb") as handle:
+                        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                except OSError:
+                    continue
+        fingerprint = digest.hexdigest()
+        self._deployment_fingerprint_cache = fingerprint
+        return fingerprint
+
     def deployment_plugin_id(self):
-        suffix = ".dp64" if self.architecture == "x64" else ".dp32"
-        try:
-            plugin = Path(self.deployment) / "plugins" / f"x64dbg-MCP-Server{suffix}"
-            stat = plugin.stat()
-            return f"{stat.st_size}:{stat.st_mtime_ns}"
-        except OSError:
-            return "unknown"
+        return self.deployment_fingerprint()[:32]
 
     def save_cached_catalog(self, result):
         try:
             self.catalog_cache.parent.mkdir(parents=True, exist_ok=True)
             self.catalog_cache.write_text(json.dumps({
+                "catalogSchema": CATALOG_SCHEMA_VERSION,
+                "bridgeVersion": BRIDGE_VERSION,
                 "backendVersion": (self.server_info or {}).get("version", "unknown"),
+                "deploymentFingerprint": self.deployment_fingerprint(),
                 "pluginId": self.deployment_plugin_id(),
                 "result": result,
             }), encoding="utf-8")
@@ -342,13 +537,130 @@ class Backend:
             return None
         if not isinstance(cached, dict) or not isinstance(cached.get("result"), dict):
             return None
-        if cached.get("pluginId") != self.deployment_plugin_id():
+        if cached.get("catalogSchema") != CATALOG_SCHEMA_VERSION:
+            return None
+        if cached.get("bridgeVersion") != BRIDGE_VERSION:
+            return None
+        if cached.get("deploymentFingerprint") != self.deployment_fingerprint():
             return None
         return cached["result"]
 
+    def cached_or_static_catalog(self):
+        cached = self.load_cached_catalog()
+        if cached is not None:
+            return cached
+        return static_catalog(self.architecture)
+
+    def _remove_registry(self):
+        if self.registry_path:
+            agent_support.remove_registry_file(self.registry_path)
+            self.registry_path = None
+
+    def _write_registry(self):
+        self._remove_registry()
+        if self.pid is None or self.creation_time is None:
+            return
+        try:
+            self.registry_path = agent_support.write_bridge_registry({
+                "pid": self.pid,
+                "creationTime": self.creation_time,
+                "legacyPort": self.port,
+                "legacyToken": self.auth,
+                "architecture": self.architecture,
+                "elevated": self.elevated,
+                "stage": str(self.stage) if self.stage else None,
+                "profile": str(self.profile) if self.profile else None,
+                "executablePath": str(Path(self.stage) / "wininspect.exe") if self.stage else None,
+                "bridgeVersion": BRIDGE_VERSION,
+                "deploymentFingerprint": self.deployment_fingerprint(),
+            })
+        except OSError as error:
+            log(f"bridge registry write failed: {error}")
+
+    def _refresh_agent_endpoint(self, wait=0.0):
+        if self.pid is None or self.creation_time is None:
+            return False
+        deadline = time.monotonic() + wait
+        while True:
+            entry = agent_support.find_agent_registry(self.pid, self.creation_time)
+            if entry and isinstance(entry.get("port"), int) and isinstance(entry.get("token"), str):
+                try:
+                    info = agent_support.agent_rpc(entry["port"], entry["token"], "server.info", timeout=2.0)
+                except Exception:
+                    info = None
+                if info and int(info.get("pid", -1)) == int(self.pid) and agent_support.listener_pid(entry["port"]) == int(self.pid):
+                    self.agent_port = int(entry["port"])
+                    self.agent_token = entry["token"]
+                    self.agent_version = info.get("version")
+                    return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+
+    def agent_call(self, method, params=None):
+        if self.agent_port is None or self.agent_token is None:
+            self._refresh_agent_endpoint(wait=0.5)
+        if self.agent_port is None or self.agent_token is None:
+            raise BridgeError(
+                "This debugger instance does not expose the GUI/plugin agent endpoint. "
+                "Update the debugger deployment or start a bridge-owned instance with the current build.")
+        try:
+            return agent_support.agent_rpc(self.agent_port, self.agent_token, method, params or {}, timeout=self.request_timeout)
+        except agent_support.AgentRpcError as error:
+            raise BridgeError(str(error))
+
+    def _log_backend_ready(self):
+        log(f"backend ready: {self.server_info.get('name')} {self.server_info.get('version')}")
+
+    def _connect_ready(self):
+        deadline = time.monotonic() + self.startup_timeout
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise BridgeError(f"Debugger exited during startup with code {self.proc.returncode}")
+            try:
+                with socket.create_connection((HOST, self.port), 0.3):
+                    break
+            except OSError:
+                time.sleep(0.15)
+        else:
+            raise BridgeError("Owned MCP endpoint did not become ready")
+        if listener_pid(self.port) != self.pid:
+            raise BridgeError("MCP listener does not belong to the owned debugger process")
+        self.session = None
+        self.rid = 1
+        response = self.raw({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                             "params": {"protocolVersion": BACKEND_PROTOCOL, "capabilities": {},
+                                        "clientInfo": {"name": BRIDGE_NAME, "version": BRIDGE_VERSION}}})
+        result = (response or {}).get("result", {})
+        if not result.get("serverInfo"):
+            raise BridgeError("Legacy initialization failed")
+        self.server_info = result["serverInfo"]
+        self.capabilities = result.get("capabilities", {})
+        self.instructions = result.get("instructions")
+        self.raw({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self._log_backend_ready()
+        self.started = True
+        self.note_activity()
+        self._refresh_agent_endpoint(wait=0.5)
+        if self.agent_port:
+            log(f"agent GUI endpoint ready on port {self.agent_port} (v{self.agent_version})")
+        self._write_registry()
+
     def start(self):
+        if self.adopted:
+            log("attached debugger exited; returning to a bridge-owned debugger")
+            self.detach_adopted()
+        if self.job is not None:
+            self.job.close()
+            self.job = None
+        if self.proc is not None and self.proc.poll() is not None:
+            self.proc = None
+        if self.run_root is None:
+            DEFAULT_RUN_ROOT.mkdir(parents=True, exist_ok=True)
+            self.run_root = Path(tempfile.mkdtemp(prefix="agentic-", dir=str(DEFAULT_RUN_ROOT)))
         self.run_root.mkdir(parents=True, exist_ok=True)
         self.stage = stage_deployment(self.deployment, self.run_root, self.architecture)
+        agent_support.harden_path(self.stage, directory=True)
         self.profile = self.run_root / "profile"
         self.profile.mkdir(exist_ok=True)
         write_profile_ini(self.profile, self.hide_debugger, self.loader_breaks)
@@ -359,59 +671,234 @@ class Backend:
         environment = os.environ.copy()
         for variable in ("QTDIR", "QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH", "QML_IMPORT_PATH", "QML2_IMPORT_PATH"):
             environment.pop(variable, None)
-        self.job = OwnedJob()
         command = [str(self.stage / "wininspect.exe"), "-userdir", str(self.profile)]
-        self.proc = subprocess.Popen(command, cwd=str(self.run_root), env=environment)
+        use_elevation = self.elevate and not agent_support.current_process_elevated()
         try:
-            self.job.assign(self.proc)
-            identity = process_identity(self.proc)
-            log(f"debugger pid={identity['pid']} port={self.port} stage={self.stage}")
-            deadline = time.monotonic() + self.startup_timeout
-            while time.monotonic() < deadline:
-                if self.proc.poll() is not None:
-                    raise BridgeError(f"Debugger exited during startup with code {self.proc.returncode}")
+            if use_elevation:
+                self.job = None
+                args = subprocess.list2cmdline(["-userdir", str(self.profile)])
+                log("requesting administrator elevation (UAC prompt)")
                 try:
-                    with socket.create_connection((HOST, self.port), 0.3):
-                        break
-                except OSError:
-                    time.sleep(0.15)
+                    launched = agent_support.shell_execute_runas(self.stage / "wininspect.exe", args, str(self.run_root))
+                except agent_support.DiscoveryError as error:
+                    self.elevate = False
+                    raise BridgeError(str(error))
+                self.proc = ExternalProcess(launched["pid"], launched["creationTime"])
+                self.pid = launched["pid"]
+                self.creation_time = launched["creationTime"]
+                self.elevated = True
             else:
-                raise BridgeError("Owned MCP endpoint did not become ready")
-            if listener_pid(self.port) != self.proc.pid:
-                raise BridgeError("MCP listener does not belong to the owned debugger process")
-            response = self.raw({"jsonrpc": "2.0", "id": 0, "method": "initialize",
-                                 "params": {"protocolVersion": BACKEND_PROTOCOL, "capabilities": {},
-                                            "clientInfo": {"name": BRIDGE_NAME, "version": BRIDGE_VERSION}}})
-            result = (response or {}).get("result", {})
-            if not result.get("serverInfo"):
-                raise BridgeError("Legacy initialization failed")
-            self.server_info = result["serverInfo"]
-            self.capabilities = result.get("capabilities", {})
-            self.instructions = result.get("instructions")
-            self.raw({"jsonrpc": "2.0", "method": "notifications/initialized"})
-            log(f"backend ready: {self.server_info.get('name')} {self.server_info.get('version')}")
-            self.started = True
-            self.note_activity()
+                self.job = OwnedJob()
+                self.proc = subprocess.Popen(command, cwd=str(self.run_root), env=environment)
+                self.job.assign(self.proc)
+                identity = process_identity(self.proc)
+                self.pid = identity["pid"]
+                self.creation_time = identity["creationTime"]
+                self.elevated = agent_support.current_process_elevated() or (
+                    agent_support.process_token_elevated(self.pid) is True)
+            log(f"debugger pid={self.pid} port={self.port} stage={self.stage} elevated={self.elevated}")
+            self._connect_ready()
         except BaseException:
             self.stop()
             raise
         return self.server_info
 
-    def stop(self):
+    def relaunch_elevated(self):
+        if self.adopted:
+            raise BridgeError(
+                "Cannot elevate an attached external instance. Detach with BridgeDetachInstance, then call BridgeElevate.")
+        if self.is_running() and self.elevated:
+            return self.status_info()
+        if not self.is_running() and self.stage is None:
+            self.elevate = True
+            self.start()
+            return self.status_info()
+        if not self.is_running():
+            self.elevate = True
+            self.start()
+            return self.status_info()
+        if agent_support.current_process_elevated():
+            self.elevated = True
+            return self.status_info()
+        log("relaunching debugger elevated (UAC prompt)")
+        self.stop()
+        if self.stage is None or self.profile is None:
+            self.elevate = True
+            self.start()
+            return self.status_info()
+        if self.port is None:
+            self.port = free_port()
+        (self.stage / "mcp_config.json").write_text(
+            json.dumps({"IpAddress": HOST, "Port": self.port, "AutoStart": True, "AuthToken": self.auth}),
+            encoding="utf-8")
+        args = subprocess.list2cmdline(["-userdir", str(self.profile)])
+        self.session = None
+        self.rid = 1
+        self.started = False
+        self.elevate = True
+        try:
+            try:
+                launched = agent_support.shell_execute_runas(self.stage / "wininspect.exe", args, str(self.run_root))
+            except agent_support.DiscoveryError as error:
+                self.elevate = False
+                raise BridgeError(str(error))
+            self.proc = ExternalProcess(launched["pid"], launched["creationTime"])
+            self.pid = launched["pid"]
+            self.creation_time = launched["creationTime"]
+            self.elevated = True
+            self.job = None
+            log(f"elevated debugger pid={self.pid} port={self.port} stage={self.stage}")
+            self._connect_ready()
+        except BaseException:
+            self.stop()
+            raise
+        return self.status_info()
+
+    def stop(self, cleanup=False):
+        self._remove_registry()
+        if self.adopted:
+            self.session = None
+            self.started = False
+            return
         if self.proc is not None:
             if self.proc.poll() is None:
-                close_owned_windows(self.proc.pid)
-                try:
-                    self.proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
-                    self.proc.wait(timeout=5)
+                if self.elevated or isinstance(self.proc, ExternalProcess):
+                    stopped = False
+                    self._refresh_agent_endpoint(wait=0.0)
+                    if self.agent_port and self.agent_token:
+                        try:
+                            agent_support.agent_rpc(self.agent_port, self.agent_token, "app.exit", timeout=2.0)
+                        except Exception as error:
+                            log(f"agent exit request failed: {error}")
+                        try:
+                            self.proc.wait(timeout=5)
+                            stopped = True
+                        except subprocess.TimeoutExpired:
+                            pass
+                    if not stopped:
+                        log("elevated debugger did not exit automatically; close it manually if it is still open")
+                else:
+                    close_owned_windows(self.proc.pid)
+                    try:
+                        self.proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+                        self.proc.wait(timeout=5)
             self.proc = None
         if self.job is not None:
             self.job.close()
             self.job = None
         self.session = None
         self.started = False
+        self.agent_port = None
+        self.agent_token = None
+        self.agent_version = None
+        self.pid = None
+        self.creation_time = None
+        self.elevated = False
+        self.elevate = False
+        if cleanup and self.run_root is not None and not self._explicit_run_root:
+            clear_directory(self.run_root, attempts=3, delay=0.2)
+
+    def attach_entry(self, entry):
+        port = entry.get("_legacyPort")
+        token = entry.get("_legacyToken")
+        if not isinstance(port, int) or not isinstance(token, str):
+            raise BridgeError("The selected instance has no reachable legacy MCP endpoint")
+        server_info = agent_support.probe_legacy(port, token, timeout=3.0)
+        if not server_info:
+            raise BridgeError("The selected instance rejected the authenticated MCP initialize")
+        if self.adopted:
+            self.detach_adopted()
+        elif self.is_running():
+            self.stop()
+        self.adopted = True
+        self._owned_idle_timeout = self.idle_timeout
+        self.idle_timeout = 0
+        self.port = port
+        self.auth = token
+        self.pid = int(entry["pid"])
+        self.creation_time = str(entry["creationTime"])
+        self.elevated = bool(entry.get("elevated"))
+        self.architecture = entry.get("architecture") or self.architecture
+        self.proc = ExternalProcess(self.pid, self.creation_time, adopted=True)
+        self.stage = None
+        self.profile = None
+        self.job = None
+        self.session = None
+        self.server_info = None
+        self.capabilities = None
+        self.instructions = None
+        self.started = False
+        self.rid = 1
+        self.agent_port = entry.get("_agentPort")
+        self.agent_token = entry.get("_agentToken")
+        self.agent_version = entry.get("_agentVersion")
+        self.registry_path = None
+        try:
+            response = self.raw({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                                 "params": {"protocolVersion": BACKEND_PROTOCOL, "capabilities": {},
+                                            "clientInfo": {"name": BRIDGE_NAME, "version": BRIDGE_VERSION}}})
+            result = (response or {}).get("result", {})
+            if not result.get("serverInfo"):
+                raise BridgeError("Attached instance failed MCP initialization")
+            self.server_info = result["serverInfo"]
+            self.capabilities = result.get("capabilities", {})
+            self.instructions = result.get("instructions")
+            self.raw({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            self.started = True
+            self.note_activity()
+        except BaseException:
+            self.detach_adopted()
+            raise
+        if self.agent_port is None:
+            self._refresh_agent_endpoint(wait=0.2)
+        log(f"attached to instance pid={self.pid} port={self.port} elevated={self.elevated}")
+        return self.status_info()
+
+    def detach_adopted(self):
+        if not self.adopted:
+            return False
+        self.adopted = False
+        self.session = None
+        self.started = False
+        self.proc = None
+        self.pid = None
+        self.creation_time = None
+        self.port = None
+        self.auth = secrets.token_hex(32)
+        self.server_info = None
+        self.capabilities = None
+        self.instructions = None
+        self.agent_port = None
+        self.agent_token = None
+        self.agent_version = None
+        self.stage = None
+        self.profile = None
+        self.job = None
+        self.rid = 1
+        self.idle_timeout = self._owned_idle_timeout
+        self.elevate = False
+        self.elevated = False
+        return True
+
+    def status_info(self):
+        running = self.is_running()
+        return {
+            "pid": self.pid if running else None,
+            "creationTime": self.creation_time if running else None,
+            "architecture": self.architecture,
+            "running": running,
+            "adopted": self.adopted,
+            "elevated": self.elevated if running else False,
+            "agentServer": {
+                "available": bool(self.agent_port and self.agent_token),
+                "port": self.agent_port,
+                "version": self.agent_version,
+            },
+            "backend": self.server_info or {"status": "not-started"},
+            "deploymentFingerprint": self.deployment_fingerprint() if hasattr(self, "deployment") else None,
+        }
 
     def raw(self, payload):
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
@@ -473,32 +960,219 @@ class StdioServer:
         idle = self.backend.__dict__.get("idle_timeout", DEFAULT_IDLE_TIMEOUT)
         idle_note = (f"Debugger GUI starts visibly on the first tool call and stops after {idle}s idle. "
                      if idle else "Debugger GUI starts visibly on the first tool call and stays until the session ends. ")
-        return (f"{BRIDGE_NAME} stdio bridge {BRIDGE_VERSION}. One isolated debugger per session (staged copy, fresh profile). "
+        return (f"{BRIDGE_NAME} stdio bridge {BRIDGE_VERSION}. One debugger per session (staged copy, fresh profile); "
+                "use BridgeListInstances to see every active x64dbg window/endpoint (including elevated admin instances) and "
+                "BridgeAttachInstance to target an existing one. "
                 + idle_note +
-                "All backend tools plus BridgeInfo are callable; "
-                "results end with a [state] trailer and GetEventLog carries a bridge journal with observed addresses. "
-                "Stopping the idle debugger discards debug state (target, breakpoints); the next call starts fresh. "
-                "Loader stops: TLS/DLL/thread breaks off, entry stop on. "
-                "Bare `.RVA` addresses resolve against the current module. "
-                "Third-party DLLs (shell mods, AV) may inject into debug targets and appear in module lists.")
+                "All backend tools plus bridge tools are callable: BridgeInfo, BridgeListInstances, BridgeAttachInstance, "
+                "BridgeDetachInstance, BridgeElevate, BridgeListWindows, BridgeListActions, BridgeInvokeAction, "
+                "BridgeSetActionChecked, BridgeListWidgets, BridgeInvokeWidget, BridgeSetWidgetValue, BridgeReadWidgetItems, "
+                "BridgeActivateWindow, BridgeCloseWindow, BridgeListPlugins. "
+                "Elevation: BridgeElevate (or LoadBinary on a requireAdministrator target) shows one UAC prompt; the stdio MCP "
+                "session stays alive across the elevated relaunch. "
+                "GUI/plugins: use BridgeListActions/BridgeInvokeAction to open menus and plugin dialogs (e.g. ScyllaHide), then "
+                "BridgeListWidgets/BridgeInvokeWidget/BridgeSetWidgetValue to operate their controls. "
+                "Backend results end with a [state] trailer and GetEventLog carries the bridge journal; loader stops are off; "
+                "bare `.RVA` addresses resolve against the current module.")
 
     def bridge_info_text(self):
         windows = sys.getwindowsversion()
-        running = self.backend.is_running() if hasattr(self.backend, "is_running") else False
-        proc = self.backend.__dict__.get("proc")
+        backend = self.backend
+        running = backend.is_running() if hasattr(backend, "is_running") else False
+        proc = backend.__dict__.get("proc")
+        pid = getattr(backend, "pid", None) or (proc.pid if running and proc is not None else None)
+        creation = getattr(backend, "creation_time", None)
+        backend_tool_count = None
+        try:
+            cached = backend.cached_or_static_catalog()
+            if isinstance(cached, dict) and isinstance(cached.get("tools"), list):
+                backend_tool_count = len(cached["tools"])
+        except (AttributeError, BridgeError):
+            backend_tool_count = None
         info = {
             "bridge": {"name": BRIDGE_NAME, "version": BRIDGE_VERSION},
-            "backend": self.backend.server_info or {"status": "not-started"},
+            "backend": backend.server_info or {"status": "not-started"},
             "lifecycle": {"mode": "lazy", "running": running,
-                          "idleTimeout": self.backend.__dict__.get("idle_timeout", DEFAULT_IDLE_TIMEOUT)},
-            "debugger": {"pid": proc.pid if running else None, "architecture": self.backend.architecture},
-            "profile": {"hideDebugger": self.backend.hide_debugger, "loaderBreaks": self.backend.loader_breaks},
+                          "adopted": bool(getattr(backend, "adopted", False)),
+                          "elevated": bool(getattr(backend, "elevated", False)),
+                          "idleTimeout": backend.__dict__.get("idle_timeout", DEFAULT_IDLE_TIMEOUT)},
+            "debugger": {"pid": pid if running else None,
+                         "creationTime": creation if running else None,
+                         "architecture": backend.architecture,
+                         "elevated": bool(getattr(backend, "elevated", False)) if running else False,
+                         "adopted": bool(getattr(backend, "adopted", False))},
+            "agentServer": {"available": bool(getattr(backend, "agent_port", None) and getattr(backend, "agent_token", None)),
+                            "port": getattr(backend, "agent_port", None),
+                            "version": getattr(backend, "agent_version", None)},
+            "deployment": {"fingerprint": getattr(backend, "deployment_fingerprint", lambda: None)()},
+            "profile": {"hideDebugger": backend.hide_debugger, "loaderBreaks": backend.loader_breaks},
+            "tools": {"backend": backend_tool_count, "bridge": len(BRIDGE_TOOLS)},
             "host": {"windows": f"{windows.major}.{windows.minor}.{windows.build}", "isolatedStage": True},
             "notes": ["Bare `.RVA` addresses are resolved against the current module before forwarding.",
+                      "BridgeListInstances lists every active x64dbg window including elevated and user-started instances.",
+                      "BridgeElevate requests a single UAC prompt while preserving this stdio MCP session.",
+                      "GUI/plugin tools operate the live Qt action/widget tree, including plugin dialogs such as ScyllaHide.",
                       "Third-party DLLs injected into targets (shell extensions, mods, AV) show up in ListModules.",
                       "The debugger GUI only runs while tools are in use; an idle stop discards debug state."],
         }
         return json.dumps(info, indent=2)
+
+    @staticmethod
+    def tool_text_result(data):
+        if isinstance(data, str):
+            text = data
+        else:
+            text = json.dumps(data, indent=2, ensure_ascii=False)
+        return {"content": [{"type": "text", "text": text}]}
+
+    def _agent_call(self, method, arguments):
+        with self.backend._guard:
+            if not self.backend.is_running():
+                self.backend.ensure_started()
+            result = self.backend.agent_call(method, arguments or {})
+            self.backend.note_activity()
+        return result
+
+    def _maybe_elevate_for_call(self, name, arguments):
+        if name != "LoadBinary" or not isinstance(arguments, dict):
+            return
+        target = arguments.get("filePath")
+        if not isinstance(target, str) or not agent_support.pe_requires_elevation(target):
+            return
+        if getattr(self.backend, "elevated", False):
+            return
+        if getattr(self.backend, "adopted", False):
+            raise BridgeError(
+                "This target requires administrator privileges, but the session is attached to an unelevated external instance. "
+                "Detach with BridgeDetachInstance or attach an elevated instance from BridgeListInstances.")
+        if self.backend.is_running():
+            log("target requires elevation; relaunching debugger through UAC")
+            self.backend.relaunch_elevated()
+        else:
+            log("target requires elevation; starting elevated debugger through UAC")
+            self.backend.elevate = True
+
+    @staticmethod
+    def _response_requests_elevation(response):
+        if not isinstance(response, dict):
+            return False
+        result = response.get("result") or {}
+        texts = [item.get("text", "") for item in result.get("content", []) if isinstance(item, dict)]
+        text = "\n".join(texts).lower()
+        return "winerror@740" in text or "requires elevation" in text or "error_elevation_required" in text
+
+    def handle_bridge_tool(self, name, arguments):
+        arguments = arguments if isinstance(arguments, dict) else {}
+        if name == "BridgeListInstances":
+            instances = agent_support.discover_instances(self.backend.architecture)
+            current = self.backend.current_identity() if self.backend.is_running() else None
+            public = [agent_support.sanitize_instance(item, current) for item in instances]
+            payload = {
+                "bridge": {"name": BRIDGE_NAME, "version": BRIDGE_VERSION, "bridgePid": os.getpid(),
+                           "architecture": self.backend.architecture,
+                           "currentIdentity": f"{current[0]}:{current[1]}" if current else None},
+                "instances": public,
+            }
+            return self.tool_text_result(payload)
+        if name == "BridgeAttachInstance":
+            selector = {key: arguments[key] for key in ("instanceId", "pid", "port", "hwnd")
+                        if arguments.get(key) not in (None, "")}
+            if not selector:
+                raise BridgeError("Provide at least one of instanceId, pid, port or hwnd")
+            instances = agent_support.discover_instances(self.backend.architecture)
+            try:
+                target = agent_support.match_instance(instances, selector)
+            except agent_support.DiscoveryError as error:
+                raise BridgeError(str(error))
+            if not target.get("attachable"):
+                raise BridgeError("The selected instance has no reachable authenticated MCP endpoint")
+            with self.backend._guard:
+                status = self.backend.attach_entry(target)
+            payload = {"attached": status, "instance": agent_support.sanitize_instance(target, self.backend.current_identity())}
+            return self.tool_text_result(payload)
+        if name == "BridgeDetachInstance":
+            with self.backend._guard:
+                detached = self.backend.detach_adopted()
+            return self.tool_text_result({"detached": detached, "status": self.backend.status_info()})
+        if name == "BridgeElevate":
+            if getattr(self.backend, "adopted", False):
+                raise BridgeError(
+                    "Cannot elevate an attached external instance. Detach with BridgeDetachInstance, then call BridgeElevate.")
+            with self.backend._guard:
+                if not self.backend.is_running():
+                    self.backend.elevate = True
+                    self.backend.ensure_started()
+                else:
+                    self.backend.relaunch_elevated()
+                status = self.backend.status_info()
+            return self.tool_text_result({"elevated": True, "status": status})
+        if name == "BridgeListWindows":
+            params = {key: arguments[key] for key in ("includeHidden", "query") if key in arguments}
+            return self.tool_text_result(self._agent_call("windows.list", params))
+        if name == "BridgeListActions":
+            params = {key: arguments[key] for key in (
+                "query", "menu", "menuPath", "enabled", "visible", "checkedOnly", "includeMenus", "limit", "offset"
+            ) if key in arguments}
+            return self.tool_text_result(self._agent_call("actions.list", params))
+        if name == "BridgeInvokeAction":
+            params = {key: arguments[key] for key in (
+                "actionId", "text", "menuPath", "objectName", "checked"
+            ) if key in arguments}
+            return self.tool_text_result(self._agent_call("actions.invoke", params))
+        if name == "BridgeSetActionChecked":
+            params = {key: arguments[key] for key in (
+                "actionId", "text", "menuPath", "objectName", "checked"
+            ) if key in arguments}
+            return self.tool_text_result(self._agent_call("actions.setChecked", params))
+        if name == "BridgeListWidgets":
+            params = {key: arguments[key] for key in (
+                "windowId", "includeHidden", "query", "type", "class", "objectName", "limit", "offset"
+            ) if key in arguments}
+            return self.tool_text_result(self._agent_call("widgets.list", params))
+        if name == "BridgeInvokeWidget":
+            params = {key: arguments[key] for key in (
+                "widgetId", "windowId", "objectName", "text", "type", "class", "index"
+            ) if key in arguments}
+            return self.tool_text_result(self._agent_call("widgets.invoke", params))
+        if name == "BridgeSetWidgetValue":
+            params = {key: arguments[key] for key in (
+                "widgetId", "windowId", "objectName", "text", "type", "class", "index",
+                "value", "checked", "row", "column", "itemText"
+            ) if key in arguments}
+            return self.tool_text_result(self._agent_call("widgets.setValue", params))
+        if name == "BridgeReadWidgetItems":
+            params = {key: arguments[key] for key in (
+                "widgetId", "windowId", "objectName", "text", "type", "class", "offset", "limit"
+            ) if key in arguments}
+            return self.tool_text_result(self._agent_call("widgets.listItems", params))
+        if name == "BridgeActivateWindow":
+            params = {key: arguments[key] for key in ("windowId", "title", "objectName") if key in arguments}
+            return self.tool_text_result(self._agent_call("windows.activate", params))
+        if name == "BridgeCloseWindow":
+            params = {key: arguments[key] for key in ("windowId", "title", "objectName") if key in arguments}
+            return self.tool_text_result(self._agent_call("windows.close", params))
+        if name == "BridgeListPlugins":
+            try:
+                return self.tool_text_result(self._agent_call("plugins.list", {}))
+            except BridgeError as error:
+                if "agent endpoint" not in str(error).lower():
+                    raise
+                deployment = self.backend.deployment
+                plugin_dir = Path(deployment) / "plugins"
+                files = []
+                if plugin_dir.is_dir():
+                    for entry in sorted(plugin_dir.iterdir()):
+                        if entry.is_file():
+                            files.append({"name": entry.name, "path": str(entry), "size": entry.stat().st_size,
+                                          "suffix": entry.suffix.lower()})
+                return self.tool_text_result({
+                    "agentEndpoint": False,
+                    "pluginDirectory": str(plugin_dir),
+                    "files": files,
+                    "menuActions": [],
+                    "note": "Plugin menu actions require a debugger built with the updated GUI agent endpoint.",
+                })
+        raise BridgeError(f"Unknown bridge tool: {name}")
 
     def normalize_arguments(self, arguments):
         """Rewrite a bare `.RVA` address against the current module base."""
@@ -579,7 +1253,7 @@ class StdioServer:
                     self.backend.note_activity()
                     self.backend.save_cached_catalog(merged)
                 else:
-                    cached = self.backend.load_cached_catalog()
+                    cached = self.backend.cached_or_static_catalog()
                     if cached is None:
                         log("no cached tool catalog, starting debugger for tools/list")
                         with self.backend._guard:
@@ -594,20 +1268,46 @@ class StdioServer:
                         self.backend.save_cached_catalog(merged)
                     else:
                         merged = dict(cached)
-                merged["tools"] = [*merged.get("tools", []), dict(BRIDGE_TOOL)]
+                merged["tools"] = [*merged.get("tools", []), *copy.deepcopy(BRIDGE_TOOLS)]
                 return {"jsonrpc": "2.0", "id": message["id"], "result": merged} if has_id else None
             if method == "tools/call":
                 name = (params or {}).get("name")
+                arguments = (params or {}).get("arguments") if isinstance(params, dict) else {}
+                if not isinstance(arguments, dict):
+                    arguments = {}
                 if name == "BridgeInfo":
-                    info = {"content": [{"type": "text", "text": self.bridge_info_text()}]}
+                    info = self.tool_text_result(self.bridge_info_text())
+                    if self.backend.is_running():
+                        self.backend.note_activity()
                     return {"jsonrpc": "2.0", "id": message["id"], "result": info} if has_id else None
+                if name in BRIDGE_TOOL_NAMES:
+                    result = self.handle_bridge_tool(name, arguments)
+                    if self.backend.is_running():
+                        self.backend.note_activity()
+                    return {"jsonrpc": "2.0", "id": message["id"], "result": result} if has_id else None
                 with self.backend._guard:
+                    self._maybe_elevate_for_call(name, arguments)
                     self.backend.ensure_started()
                     forwarded = dict(params or {})
                     if isinstance(forwarded.get("arguments"), dict):
                         forwarded["arguments"] = self.normalize_arguments(forwarded["arguments"])
                     response = self.backend.call_backend(method, forwarded or None)
                     self.backend.note_activity()
+                    if (not getattr(self.backend, "elevated", False) and not getattr(self.backend, "adopted", False)
+                            and name in ("LoadBinary", "AttachProcess") and self._response_requests_elevation(response)):
+                        log("backend reported elevation required; reconnecting or relaunching elevated and retrying once")
+                        adopted_replacement = False
+                        for _ in range(10):
+                            if self.backend._try_adopt_replacement():
+                                adopted_replacement = True
+                                break
+                            if self.backend.is_running():
+                                break
+                            time.sleep(0.2)
+                        if not adopted_replacement:
+                            self.backend.relaunch_elevated()
+                        response = self.backend.call_backend(method, forwarded or None)
+                        self.backend.note_activity()
                 if response is None:
                     raise BridgeError(f"Backend {method} returned no response")
                 if "error" in response and response["error"]:
@@ -775,6 +1475,15 @@ def run_self_test():
         lazy.idle_timeout = 120
         lazy.catalog_cache = Path(cache_file)
         lazy.last_activity = time.monotonic()
+        lazy.adopted = False
+        lazy.elevated = False
+        lazy.elevate = False
+        lazy.pid = None
+        lazy.creation_time = None
+        lazy.agent_port = None
+        lazy.agent_token = None
+        lazy.agent_version = None
+        lazy._deployment_fingerprint_cache = None
         lazy._guard = threading.RLock()
         return lazy
 
@@ -804,6 +1513,15 @@ def run_self_test():
         backend.idle_timeout = 0
         backend.catalog_cache = Path(cache_dir) / "running-catalog.json"
         backend.last_activity = time.monotonic()
+        backend.adopted = False
+        backend.elevated = False
+        backend.elevate = False
+        backend.pid = 424242
+        backend.creation_time = "1"
+        backend.agent_port = None
+        backend.agent_token = None
+        backend.agent_version = None
+        backend._deployment_fingerprint_cache = None
         backend._guard = threading.RLock()
         frontend = StdioServer.__new__(StdioServer)
         frontend.backend = backend
@@ -815,8 +1533,37 @@ def run_self_test():
         assert initialize["result"]["protocolVersion"] == "2025-03-26", initialize
         assert initialize["result"]["serverInfo"]["name"] == BRIDGE_NAME, initialize
         assert BRIDGE_NAME in initialize["result"]["instructions"], initialize
+        bridge_tool_names = [tool["name"] for tool in BRIDGE_TOOLS]
+        assert bridge_tool_names[-1] == "BridgeInfo", bridge_tool_names
         listed = frontend.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-        assert [tool["name"] for tool in listed["result"]["tools"]] == ["Echo", "BridgeInfo"], listed
+        assert [tool["name"] for tool in listed["result"]["tools"]] == ["Echo", *bridge_tool_names], listed
+        # Discovery helpers must never leak tokens and must recognize elevation manifests.
+        leaked = agent_support.sanitize_instance({
+            "id": "1:2", "pid": 1, "token": "secret-token", "_legacyToken": "secret-token",
+            "mcp": {"port": 9094, "tokenAvailable": True}, "agent": {"port": 1234, "token": "secret-token"},
+        })
+        assert "secret-token" not in json.dumps(leaked), leaked
+        assert "_legacyToken" not in leaked and "token" not in leaked["mcp"], leaked
+        manifest_probe = Path(cache_dir) / "elevation-probe.exe"
+        manifest_probe.write_bytes(b"MZ" + b"\x00" * 62 + b"<requestedExecutionLevel level='requireAdministrator'/>")
+        try:
+            assert agent_support.pe_requires_elevation(manifest_probe) is True
+            manifest_probe.write_bytes(b"MZ" + b"<requestedExecutionLevel level='asInvoker'/>")
+            assert agent_support.pe_requires_elevation(manifest_probe) is False
+        finally:
+            manifest_probe.unlink(missing_ok=True)
+        original_instance_dir = agent_support.INSTANCE_DIR
+        try:
+            agent_support.INSTANCE_DIR = Path(cache_dir) / "instances"
+            registry_path = agent_support.write_bridge_registry({
+                "pid": 99, "creationTime": "123", "legacyPort": 5555, "legacyToken": "hidden-token",
+            })
+            entries = agent_support.find_bridge_registries(99, "123")
+            assert len(entries) == 1 and entries[0]["legacyToken"] == "hidden-token", entries
+            agent_support.remove_registry_file(registry_path)
+            assert not registry_path.exists()
+        finally:
+            agent_support.INSTANCE_DIR = original_instance_dir
         info = frontend.handle({"jsonrpc": "2.0", "id": 20, "method": "tools/call",
                                 "params": {"name": "BridgeInfo", "arguments": {}}})
         assert f'"version": "{BRIDGE_VERSION}"' in info["result"]["content"][0]["text"], info
@@ -891,7 +1638,16 @@ def run_self_test():
         stopped.save_cached_catalog({"tools": [{"name": "Echo", "description": "echo",
                                                 "inputSchema": {"type": "object", "properties": {}}}]})
         lazy_list = stopped_frontend.handle({"jsonrpc": "2.0", "id": 102, "method": "tools/list", "params": {}})
-        assert [tool["name"] for tool in lazy_list["result"]["tools"]] == ["Echo", "BridgeInfo"], lazy_list
+        assert [tool["name"] for tool in lazy_list["result"]["tools"]] == ["Echo", *bridge_tool_names], lazy_list
+        static = static_catalog("x64")
+        assert static and len(static["tools"]) == 80 and any(item["name"] == "Echo" for item in static["tools"])
+        old_schema_cache = Path(cache_dir) / "old-schema-catalog.json"
+        old_schema_cache.write_text(json.dumps({"pluginId": "old", "result": {"tools": [{"name": "Echo"}]}}), encoding="utf-8")
+        old_frontend_backend = _lazy_backend(str(old_schema_cache))
+        old_frontend_backend.ensure_started = _must_not_start
+        old_frontend = _lazy_frontend(old_frontend_backend)
+        old_list = old_frontend.handle({"jsonrpc": "2.0", "id": 109, "method": "tools/list", "params": {}})
+        assert len(old_list["result"]["tools"]) == 80 + len(bridge_tool_names), "static catalog fallback failed"
         lazy_unknown = stopped_frontend.handle({"jsonrpc": "2.0", "id": 103, "method": "resources/list"})
         assert lazy_unknown["error"]["code"] == -32601, lazy_unknown
         assert stopped_frontend.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
@@ -918,7 +1674,7 @@ def run_self_test():
         idle.proc = _RunningProc(444444)
         idle.started = True
         idle_stops = []
-        idle.stop = lambda: idle_stops.append(True)
+        idle.stop = lambda **kwargs: idle_stops.append(True)
         idle.last_activity = time.monotonic() - 121
         assert idle.check_idle() is True and idle_stops == [True], "stale debugger was not stopped"
         idle.last_activity = time.monotonic()
@@ -959,13 +1715,38 @@ def run_smoke_test(architecture, deployment, run_root, hide_debugger, startup_ti
         frontend = StdioServer(backend)
         merged = frontend.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
         merged_names = [tool["name"] for tool in merged["result"]["tools"]]
-        if merged_names[-1] != "BridgeInfo" or len(merged_names) != len(names) + 1:
-            raise BridgeError("Smoke tools/list missed the BridgeInfo merge")
+        if merged_names[-1] != "BridgeInfo" or len(merged_names) != len(names) + len(BRIDGE_TOOLS):
+            raise BridgeError("Smoke tools/list missed the bridge tool merge")
         summary["mergedToolCount"] = len(merged_names)
         info = frontend.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                                 "params": {"name": "BridgeInfo", "arguments": {}}})
-        if f'"loaderBreaks": "{loader_breaks}"' not in info["result"]["content"][0]["text"]:
+        info_text = info["result"]["content"][0]["text"]
+        if f'"loaderBreaks": "{loader_breaks}"' not in info_text:
             raise BridgeError("Smoke BridgeInfo missed the loader-breaks profile")
+        if '"available": true' not in info_text:
+            raise BridgeError("Smoke BridgeInfo missed the GUI agent endpoint")
+        windows = frontend.handle({"jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                                   "params": {"name": "BridgeListWindows", "arguments": {}}})
+        if "windows" not in windows["result"]["content"][0]["text"]:
+            raise BridgeError("Smoke BridgeListWindows failed")
+        summary["guiWindows"] = True
+        actions = frontend.handle({"jsonrpc": "2.0", "id": 22, "method": "tools/call",
+                                   "params": {"name": "BridgeListActions", "arguments": {"query": "File"}}})
+        if "actions" not in actions["result"]["content"][0]["text"]:
+            raise BridgeError("Smoke BridgeListActions failed")
+        summary["guiActions"] = True
+        plugins = frontend.handle({"jsonrpc": "2.0", "id": 23, "method": "tools/call",
+                                   "params": {"name": "BridgeListPlugins", "arguments": {}}})
+        plugin_text = plugins["result"]["content"][0]["text"]
+        if "x64dbg-MCP-Server" not in plugin_text:
+            raise BridgeError("Smoke BridgeListPlugins missed the shipped plugin")
+        summary["plugins"] = True
+        instances = frontend.handle({"jsonrpc": "2.0", "id": 24, "method": "tools/call",
+                                     "params": {"name": "BridgeListInstances", "arguments": {}}})
+        instance_text = instances["result"]["content"][0]["text"]
+        if backend.auth in instance_text or f'"pid": {backend.pid}' not in instance_text:
+            raise BridgeError("Smoke BridgeListInstances missed the current instance or leaked a token")
+        summary["instances"] = True
         echoed = backend.call_tool("Echo", {"message": "agentic-smoke"})
         text = "\n".join(item.get("text", "") for item in echoed.get("content", []))
         if "agentic-smoke" not in text:
@@ -1031,8 +1812,12 @@ def main(argv=None):
                         help="Stop the debugger GUI after this many idle seconds (default 120, 0 disables auto-stop)")
     parser.add_argument("--eager", action="store_true",
                         help="Launch the debugger at bridge startup instead of on the first tool call")
+    parser.add_argument("--elevate", "--admin", dest="elevate", action="store_true",
+                        help="Start the bridge-owned debugger elevated via a single Windows UAC prompt")
+    parser.add_argument("--list-instances", action="store_true",
+                        help="List active x64dbg instances/windows (including elevated ones) without starting a debugger")
     parser.add_argument("--self-test", action="store_true", help="Protocol translation check without a debugger")
-    parser.add_argument("--smoke-test", action="store_true", help="Real debugger launch, list, Echo and idle state")
+    parser.add_argument("--smoke-test", action="store_true", help="Real debugger launch, list, Echo, GUI/plugin endpoints")
     parser.add_argument("--print-config", choices=sorted(EXAMPLE_CONFIGS), default=None,
                         help="Print an MCP client config snippet and exit")
     arguments = parser.parse_args(argv)
@@ -1045,24 +1830,32 @@ def main(argv=None):
             return print_config(arguments.print_config, arguments.arch)
         if arguments.self_test:
             return run_self_test()
+        if arguments.list_instances:
+            instances = [agent_support.sanitize_instance(item) for item in agent_support.discover_instances(arguments.arch)]
+            print(json.dumps({"bridge": {"version": BRIDGE_VERSION}, "instances": instances}, indent=2))
+            return 0
         if arguments.smoke_test:
             return run_smoke_test(arguments.arch, arguments.deployment, arguments.run_root,
                                   not arguments.show_debugger, arguments.startup_timeout, arguments.request_timeout,
                                   arguments.loader_breaks)
         backend = Backend(arguments.arch, arguments.deployment, arguments.run_root,
                           not arguments.show_debugger, arguments.startup_timeout, arguments.request_timeout,
-                          arguments.loader_breaks, idle_timeout=arguments.idle_timeout)
+                          arguments.loader_breaks, idle_timeout=arguments.idle_timeout, elevate=arguments.elevate)
         try:
+            pruned = agent_support.prune_stale_runs()
+            if pruned:
+                log(f"pruned {len(pruned)} stale staged debugger run directories")
             if arguments.eager:
                 backend.start()
             else:
                 log(f"lazy mode: debugger GUI starts on first tool call"
-                    + (f", stops after {arguments.idle_timeout}s idle" if arguments.idle_timeout else ", no auto-stop"))
+                    + (f", stops after {arguments.idle_timeout}s idle" if arguments.idle_timeout else ", no auto-stop")
+                    + (", elevated via UAC" if arguments.elevate else ""))
             StdioServer(backend).serve()
         finally:
-            backend.stop()
+            backend.stop(cleanup=True)
         return 0
-    except BridgeError as error:
+    except (BridgeError, agent_support.DiscoveryError) as error:
         log(f"fatal: {error}")
         return 1
 
